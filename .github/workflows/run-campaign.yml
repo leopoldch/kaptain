@@ -6,6 +6,7 @@ name: Run campaign
 # table per experiment of the evaluated runs (ktable.py), all the raw files in one artifact.
 
 on:
+  pull_request:  # TEMPORARY: checks the PR on the cluster
   workflow_dispatch:
     inputs:
       experiments:
@@ -40,7 +41,7 @@ jobs:
   run:
     if: >-
       github.repository == 'leopoldch/kaptain' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      (github.event_name == 'pull_request' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: [self-hosted, linux, x64, kaptain-cluster]
     timeout-minutes: 4320
     steps:
@@ -52,10 +53,10 @@ jobs:
       - name: Run campaign
         shell: bash
         env:
-          EXPERIMENTS: ${{ inputs.experiments }}
-          STRATEGIES: ${{ inputs.strategies }}
-          SEEDS: ${{ inputs.seeds }}
-          TRAIN_RUNS: ${{ inputs.train_runs }}
+          EXPERIMENTS: ${{ inputs.experiments || 'smoke' }}
+          STRATEGIES: ${{ inputs.strategies || 'least-allocated shortest-estimate kaptain-l1-llm' }}
+          SEEDS: ${{ inputs.seeds || '7 8' }}
+          TRAIN_RUNS: ${{ inputs.train_runs || '2' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}  # only the -llm policies use it
           RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -117,6 +118,19 @@ jobs:
             [[ -d results ]] && (cd workloads && python3 ktable.py ../results --reference least-allocated)
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$failed"
+
+      # TEMPORARY: the last policy deployed is kaptain-l1-llm; it must have learned and heard the LLM.
+      - name: Check the decider logs
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs=$(docker exec kaptain-k3s kubectl --server=https://10.50.0.1:6443 -n kube-system logs deployment/kaptain-decider)
+          for event in kaptain_step kaptain_llm kaptain_llm_failed kaptain_poll_failed; do
+            echo "$event: $(grep -c "\"$event\"" <<< "$logs" || true)"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          grep '"kaptain_llm_failed"' <<< "$logs" | head -3 || true
+          grep -q '"kaptain_step"' <<< "$logs"
+          grep -q '"event": "kaptain_llm"' <<< "$logs"
 
       - name: Upload results
         if: always()
