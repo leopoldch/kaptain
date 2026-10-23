@@ -54,9 +54,9 @@ jobs:
         shell: bash
         env:
           EXPERIMENTS: ${{ inputs.experiments || 'smoke' }}
-          STRATEGIES: ${{ inputs.strategies || 'least-allocated shortest-estimate kaptain-l1-llm' }}
-          SEEDS: ${{ inputs.seeds || '7 8' }}
-          TRAIN_RUNS: ${{ inputs.train_runs || '2' }}
+          STRATEGIES: ${{ inputs.strategies || 'least-allocated kaptain-l1-llm' }}
+          SEEDS: ${{ inputs.seeds || '7' }}
+          TRAIN_RUNS: ${{ inputs.train_runs || '1' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}  # only the -llm policies use it
           RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |

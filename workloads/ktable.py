@@ -10,7 +10,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from kexp import makespan, p95, pod_times
+from kexp import makespan, p95, pod_times, seconds
 
 # Student t, two-sided 95%, by degrees of freedom; 1.96 beyond.
 T95 = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13,
@@ -23,7 +23,7 @@ def cpu_seconds(folder):
     samples = defaultdict(list)
     with (folder / "telemetry.csv").open() as handle:
         for row in csv.DictReader(handle):
-            samples[row["node"]].append((float(row["time"]), float(row["cpu_cores"])))
+            samples[row["node"]].append((seconds(row["time"]), float(row["cpu_cores"])))
     total = 0.0
     for points in samples.values():
         points.sort()
