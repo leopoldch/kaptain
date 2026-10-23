@@ -29,6 +29,11 @@ k() {
   docker exec "$container" kubectl --server=https://10.50.0.1:6443 \
     --request-timeout=20s -n kube-system "$@"
 }
+# The same, reading stdin: kubectl runs in the K3s container, which sees no file of this checkout.
+ki() {
+  docker exec -i "$container" kubectl --server=https://10.50.0.1:6443 \
+    --request-timeout=20s -n kube-system "$@"
+}
 ready() {
   k rollout status "deployment/$1" --timeout=180s
 }
@@ -124,15 +129,14 @@ docker save "$image" | docker exec -i "$container" ctr images import -
 changing=1
 stop_scheduler
 # Kaptain counts the experiment pods: the decider may list pods, nothing else.
-k apply -f k8s/decider-rbac.yaml
+ki apply -f - < k8s/decider-rbac.yaml
 k patch deployment kaptain-decider --type merge \
   -p '{"spec":{"template":{"spec":{"serviceAccountName":"kaptain-decider","automountServiceAccountToken":true}}}}'
 if [[ -n ${OPENAI_API_KEY:-} ]]; then
   # Through stdin, never on a command line. Only the -llm strategies read it.
-  printf %s "$OPENAI_API_KEY" | docker exec -i "$container" kubectl --server=https://10.50.0.1:6443 \
-    --request-timeout=20s -n kube-system create secret generic kaptain-openai \
-    --from-file=OPENAI_API_KEY=/dev/stdin --dry-run=client -o yaml |
-    docker exec -i "$container" kubectl --server=https://10.50.0.1:6443 --request-timeout=20s apply -f -
+  printf %s "$OPENAI_API_KEY" |
+    ki create secret generic kaptain-openai --from-file=OPENAI_API_KEY=/dev/stdin --dry-run=client -o yaml |
+    ki apply -f -
   k set env deployment/kaptain-decider --from=secret/kaptain-openai
 fi
 k set image deployment/kaptain-decider decider="$image"
