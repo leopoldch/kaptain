@@ -2,76 +2,164 @@
 
 Kaptain places Kubernetes pods on a cluster whose machines differ: fast VMs, small VMs, a
 Raspberry Pi, a Jetson. For each kind of task and each node, it learns how long the task takes
-there. A reinforcement-learning policy (PPO) then picks the node, and an LLM can score the
-cluster's state to guide its training.
+there. A rule or a reinforcement-learning policy (PPO) then picks the node. For a node it has
+never measured, an LLM reads the node's data sheet and says how long each task should take.
 
 Research project for IFT-7026, Université Laval, by Léopold Chappuis and Alexandre Eberhardt.
-Every number below was measured on our own K3s cluster, not in a simulator.
+Every number below was measured on a real K3s cluster, not in a simulator.
 
 ## Results
 
-- **Knowing how long a task takes on each node gives most of the gain.** On the edge cluster,
-  rules that use these runtime estimates halve the mean delay of a pod compared with
-  least-allocated (43 to 45 s instead of 85 s), and use 36 to 41% less CPU per pod.
-- **The learned policy does not beat these rules yet.** Trained from scratch, it is unstable:
-  only 1 training in 4 got close to the rules (Figure 2). Started from the earliest-finish rule,
-  it is stable but ends level with it.
-- **The LLM has no measurable effect yet.** On the 4-worker cluster, Kaptain with the LLM's
-  bonus does no better than with a random bonus of the same kind. On the edge cluster it has the
-  lowest mean delay (42.3 s), but within the noise of earliest-finish (43.5 s).
-- **On the 4-worker cluster, avoiding the Pi is almost all that matters.** Once pods stay off
-  it, which VM they go to barely changes their delay, so there is little left to learn there.
-  That is why we moved to the edge cluster: without the 8-vCPU VM, placement has to trade
-  between slow nodes and busy ones.
+- **Knowing how long a task takes on each node gives most of the gain.** Two simple rules that
+  use these runtime estimates cut the mean delay of a pod by 33 to 45% against least-allocated
+  when a pod arrives every 5 or 3 s, with about a third less CPU per pod. Kubernetes' default scheduler
+  does no better than least-allocated.
+- **The learned policy matches the best rule at every load, with one set of weights.** No rule
+  wins everywhere: earliest-finish is best at 5 s, shortest-estimate at 2 s. Kaptain is level
+  with the best one at 5 s and 3 s and ahead at 2 s, but that lead is not established (Figure 1).
+- **On identical nodes, placement does not matter.** On three identical workers, Kaptain, the
+  rules, Kubernetes and random placement all give the same delay. The gain comes from the
+  differences between the nodes.
+- **A node never seen costs both the rules and Kaptain.** The rules try it first and pay for it
+  when it is slow. Kaptain avoids it and loses when it is useful.
+- **An LLM's guess about that node removes most of this cost for the rule.** With runtimes an
+  LLM reads off the node's data sheet, earliest-finish gains 36 to 47 s of mean delay, and 9 to
+  21 s against the same LLM without the data sheets (Figure 2).
+- **The learned policy uses that guess less well than the rule.** Even trained to meet unknown
+  nodes, Kaptain stays 15 to 19 s behind earliest-finish when both get the LLM's prior.
 
-![Mean delay and CPU per pod, per policy, on the edge cluster](figures/policies-edge.png)
+### Every node known
 
-**Figure 1. Edge cluster.** Mean delay of a pod (from its creation to its end) and the CPU time
-it used, over 5 evaluation seeds. Kaptain starts from earliest-finish and is trained 3 times
-independently, 10 runs each. Bars are 95% intervals, over the seeds, or over the trainings for
-Kaptain. Campaign
-[42422003977](https://github.com/leopoldch/kaptain/actions/runs/42422003977).
+![Mean delay per policy at three loads, on the edge cluster](figures/load.png)
 
-![Validation delay along training](figures/learning.png)
+**Figure 1. Edge cluster, every node known.** Mean delay of a pod, from its creation to its
+end, over 5 evaluation seeds. Kaptain is `kaptain-pod-alone`: trained from scratch on the 5 s
+and 2 s loads in turn, then frozen. Bars are 95% intervals, over the seeds for the rules, over
+3 independent trainings for Kaptain. Campaigns
+[42871817322](https://github.com/leopoldch/kaptain/actions/runs/42871817322) (rules),
+[42871901615](https://github.com/leopoldch/kaptain/actions/runs/42871901615) and
+[43811272325](https://github.com/leopoldch/kaptain/actions/runs/43811272325) (Kaptain).
 
-**Figure 2. 4-worker cluster: Kaptain along its training.** Each line is one training, frozen
-every 10 training runs and replayed on two validation seeds. From scratch (orange), 1 training
-in 4 reaches earliest-finish. Started from earliest-finish (blue), all 3 stay level with it.
-Campaigns [40798185088](https://github.com/leopoldch/kaptain/actions/runs/40798185088),
-[40903982901](https://github.com/leopoldch/kaptain/actions/runs/40903982901) and
-[41251873008](https://github.com/leopoldch/kaptain/actions/runs/41251873008).
+| One pod every | least-allocated | shortest-estimate | earliest-finish | Kaptain | Kaptain against the best rule |
+|---|---:|---:|---:|---:|---:|
+| 5 s | 76.0 | 44.5 | 41.0 | 43.2 | +0.9 s ± 1.7 |
+| 3 s (never trained on) | 77.6 | 52.0 | 49.9 | 47.8 | −2.1 s ± 3.1 |
+| 2 s | 79.9 | 64.8 | 81.4 | 54.5 | −6.7 s ± 7.9 |
 
-**4-worker cluster**, same workload, mean over the 5 evaluation seeds:
+The last column pairs the runs by seed and, at 5 s and 2 s, uses a second campaign of the
+rules ([42679986192](https://github.com/leopoldch/kaptain/actions/runs/42679986192)) as well:
+the same rule on the same seeds moves by 2 to 7 s between two campaigns, as much as Kaptain's
+lead. Kaptain uses as much CPU per pod as the rules (13.2 CPU-s at 5 s, against 12.8 and 13.4).
 
-| Policy | Mean delay (s) | CPU per pod (CPU-s) |
+- **Kubernetes' default scheduler:** 87.9, 101 and 92.1 s at the three loads, against 84.1,
+  87.1 and 98.5 s for least-allocated in the same campaign
+  ([44333912098](https://github.com/leopoldch/kaptain/actions/runs/44333912098)).
+- **Lighter workloads, taken from DRS:** Kaptain and earliest-finish are level (17.6 and
+  17.4 s, 25.6 and 26.3 s, 25.6 and 25.5 s on the three workloads), both about 80% under the
+  default scheduler (102 to 109 s). Campaign
+  [44600415306](https://github.com/leopoldch/kaptain/actions/runs/44600415306).
+- **What the reward is:** each decision is rewarded for the delay of the pod it placed. An
+  earlier reward, the waiting time of the whole cluster, trained 1 time in 4 from scratch; an
+  LLM's bonus added to it did no better than a random bonus.
+
+### Identical nodes
+
+Three identical workers (2 vCPU, 2 GiB) in VMs on one machine, same workload, 3 seeds. Mean
+delay of a pod in seconds:
+
+| One pod every | least-allocated | Kaptain | earliest-finish | shortest-estimate | random |
+|---|---:|---:|---:|---:|---:|
+| 5 s | 40.2 | 38.9 | 40.5 | 39.0 | 40.2 |
+| 3 s | 41.4 | 40.8 | 41.6 | 40.9 | 41.0 |
+| 2 s | 46.2 | 47.0 | 46.9 | 47.1 | 47.0 |
+
+Kaptain's gap with least-allocated is −3.1% ± 3.9, −1.5% ± 3.2 and +1.6% ± 11.8, against −40
+to −49% on the edge cluster. One training of 40 runs. Raw runs and the full write-up (in
+French) are in the release
+[vagrant-homogeneous-2026-11-28](https://github.com/leopoldch/kaptain/releases/tag/vagrant-homogeneous-2026-11-28).
+
+### Nodes never seen
+
+The policies train on some nodes, then run on more. In these cold runs Kaptain is frozen, and
+every run starts from the estimates the training left, so the new nodes are unknown each time.
+
+**Without help.** Trained on the VPS, the Pi and one small VM; Kaptain is the mean of 2
+trainings. Mean delay at 5 / 3 / 2 s:
+
+| Node added | earliest-finish | Kaptain |
 |---|---:|---:|
-| least-allocated | 40.1 | 10.2 |
-| Kubernetes default scheduler | 38.1 | 10.0 |
-| shortest-estimate | 27.9 | 8.4 |
-| earliest-finish | 28.9 | 8.5 |
-| Kaptain, from scratch (3 trainings × 40 runs) | 98.5 | 13.3 |
-| Kaptain, from earliest-finish (3 × 20) | 29.1 | 8.8 |
-| … + LLM bonus | 30.2 | 9.0 |
-| … + random bonus | 29.9 | 9.0 |
+| the Jetson, slow | 84.2 / 92.2 / 93.1 | 49.3 / 63.1 / 93.2 |
+| a second small VM, useful | 41.2 / 45.7 / 52.3 | 47.1 / 53.1 / 76.3 |
 
-The first five rows come from campaign 40903982901, the last three from 41251873008.
+Earliest-finish places its first pods on an unknown node, and sends a third of them to the
+Jetson. Kaptain gives the unknown small VM 3 to 8% of probability until a task has finished there.
+Campaigns [43524301622](https://github.com/leopoldch/kaptain/actions/runs/43524301622) and
+[43524545103](https://github.com/leopoldch/kaptain/actions/runs/43524545103).
+
+**With a prior.** Before a cold run, each task gets a starting runtime on each node where it
+never ran: a prior, as uncertain as the estimate it replaces. The LLM prior comes from the
+node's data sheet (CPU model, cores, frequency, memory, disks, read from `/proc` and `/sys`) and
+the runtimes measured on the other nodes. Its control is the same LLM and question without
+the data sheets.
+
+![Mean delay of earliest-finish by prior, with two nodes never seen](figures/prior.png)
+
+**Figure 2. Earliest-finish meets two nodes it never measured.** Trained on the two small VMs
+and the Pi; the 8-vCPU VM and the Jetson are added for the cold runs. 5 seeds, 95% intervals
+over the seeds. Campaign
+[45427468521](https://github.com/leopoldch/kaptain/actions/runs/45427468521).
+
+Same campaign, mean delay at 5 / 3 / 2 s:
+
+| Policy | No prior | Same LLM, no data sheets | LLM prior |
+|---|---:|---:|---:|
+| earliest-finish | 74.1 / 80.3 / 71.9 | 36.8 / 48.0 / 56.4 | 28.3 / 33.7 / 35.5 |
+| Kaptain | 46.8 / 57.2 / 61.8 | 77.3 / 80.5 / 99.4 | 43.7 / 52.4 / 60.8 |
+| Kaptain trained with a hidden node (`-hide`) | 51.6 / 60.5 / 71.5 | 52.3 / 61.3 / 72.2 | 43.7 / 51.2 / 54.7 |
+
+- **The LLM is wrong on the numbers and still useful.** It said about 140 s for the memory task
+  on the Jetson, which takes about 230 s. It ranked the nodes well enough: with its prior the rule sends
+  0 to 1% of pods to the Jetson, against a third without.
+- **Two LLMs, same result.** With the Jetson and a small VM as the new nodes, GPT's prior takes
+  earliest-finish from 75.9 / 85.4 / 85.2 s to 41.8 / 53.4 / 59.1 s, and Claude's from
+  77.7 / 89.7 / 89.7 s to 43.9 / 57.1 / 61.3 s. Copying the runtime of the node where the task
+  ran most gives 64.5 / 73.0 / 85.4 s. Campaigns
+  [44354247202](https://github.com/leopoldch/kaptain/actions/runs/44354247202) and
+  [44756420931](https://github.com/leopoldch/kaptain/actions/runs/44756420931).
+- **Kaptain ignores a prior it never trained with.** The plain policy gains 2 to 5 s from the
+  LLM's prior, and sends 1 to 9% of its memory pods to the 8-vCPU VM, where the rule sends 65
+  to 79%.
+- **Training with a hidden node teaches it to read the prior, not to match the rule.** With
+  `-hide`, one node is hidden at each training run and met with a noisy prior. This policy
+  gains 8 to 17 s from the LLM's prior and is not misled by the control, but sends only 31 to
+  40% of its memory pods to the 8-vCPU VM.
+
+### Limits
+
+- **Few seeds and trainings.** 5 evaluation seeds, 1 to 3 trainings per policy; the cold runs
+  with a prior have one training per policy.
+- **Separate campaigns.** The rules and Kaptain of Figure 1 ran in different campaigns.
+- **Small and synthetic.** 5 or 6 nodes, three `stress-ng` tasks, regular arrivals.
+- **Incomplete runs.** 5 of the 315 runs of campaign 45427468521 aborted, all with an LLM
+  prior, and are left out.
 
 ### Setup
 
-| | 4-worker cluster | Edge cluster |
-|---|---|---|
-| Nodes | one 8-vCPU VM, two 1-vCPU VMs, Raspberry Pi 5 | the 4-vCPU master (a VPS), Jetson Orin Nano, two 1-vCPU VMs, Raspberry Pi 5 |
-| Network | WireGuard VPN, K3s v1.31 | same |
+| | Edge cluster | Cold runs with a prior | Identical nodes |
+|---|---|---|---|
+| Nodes | the 4-vCPU master (a VPS), Jetson Orin Nano, two 1-vCPU VMs, Raspberry Pi 5 | trained on the two 1-vCPU VMs and the Pi; an 8-vCPU VM and the Jetson added | three 2-vCPU VMs on one machine |
+| Network | WireGuard VPN, K3s v1.31 | same | VirtualBox, K3s v1.31 |
 
-- **Workload:** 60 `stress-ng` pods per run, one every 5 s, a third each CPU, memory and disk
-  tasks, each with a CPU limit between 200 and 500 millicores.
-- **Seeds:** a seed fixes the pods and their arrival times. Every policy runs the same 5
+- **Workload:** 60 `stress-ng` pods per run, one every 5, 3 or 2 s, a third each CPU, memory
+  and disk tasks, each with a CPU limit between 200 and 500 millicores.
+- **Seeds:** a seed fixes the pods and their arrival times. Every policy runs the same
   evaluation seeds. The policies that learn first train on other seeds, then run frozen.
 - **The rules:**
   - least-allocated: picks the node with the most unrequested CPU and memory.
   - shortest-estimate: picks the node where the task's estimated runtime is shortest.
   - earliest-finish: adds to that estimate the work already running on the node, shared over
     its cores.
+- **The LLMs:** `gpt-6.1-terra` for the priors, `claude-opus-5-5` in campaign 44756420931.
 
 ## Reproduce with Vagrant
 
@@ -130,15 +218,18 @@ vagrant destroy -f                                           # delete everything
 
 ### Our numbers, from our raw data
 
-Every campaign on the real cluster keeps its raw runs as a GitHub artifact. To get the tables
-above from them, with their intervals:
+Every campaign on the real cluster keeps its raw runs and its log in a
+[release](https://github.com/leopoldch/kaptain/releases), named `campaign-<run>-<attempt>`. To
+get the tables above from them, with their intervals:
 
 ```bash
-gh run download 42422003977 -D results/42422003977
-python3 workloads/ktable.py results/42422003977
+gh release download campaign-45427468521-1 -R leopoldch/kaptain
+tar xzf campaign-45427468521-1.tar.gz
+python3 workloads/ktable.py campaign-45427468521-1/results
 ```
 
-On the real cluster, campaigns start from **Actions → Run campaign**.
+On the real cluster, campaigns start from **Actions → Run campaign**, and archive themselves
+in a release when they end.
 
 ## More
 
