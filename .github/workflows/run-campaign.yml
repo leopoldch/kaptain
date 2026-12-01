@@ -122,3 +122,42 @@ jobs:
           path: results/
           if-no-files-found: ignore
           retention-days: 90
+
+  # The artifact and the logs expire after 90 days on a public repository; a release does not.
+  # A job of its own, on a GitHub runner: the only one that can write, with no API key in its
+  # environment, and with gh installed.
+  archive:
+    needs: run
+    if: always() && needs.run.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read     # the artifact and the run's log
+      contents: write   # the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Archive results and log in a release
+        shell: bash
+        run: |
+          mkdir -p "campaign-$RUN"
+          gh run download "$GITHUB_RUN_ID" -n "campaign-$RUN" -D "campaign-$RUN/results" || true
+          if [[ -z $(find "campaign-$RUN/results" -name meta.json -print -quit 2>/dev/null) ]]; then
+            echo 'No run produced results: nothing to archive.'
+            exit 0
+          fi
+          # The campaign job's log, as GitHub stored it: secrets masked.
+          job=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "run") | .id')
+          gh api "repos/$GH_REPO/actions/jobs/$job/logs" > "campaign-$RUN/campaign.log" || true
+          tar czf "campaign-$RUN.tar.gz" "campaign-$RUN"
+          # A release asset must be under 2 GiB.
+          split -b 1900M -d "campaign-$RUN.tar.gz" "campaign-$RUN.tar.gz.part"
+          parts=(campaign-$RUN.tar.gz.part*)
+          (( ${#parts[@]} == 1 )) && mv "${parts[0]}" "campaign-$RUN.tar.gz" && parts=("campaign-$RUN.tar.gz")
+          gh release create "campaign-$RUN" "${parts[@]}" \
+            --target "$GITHUB_SHA" --latest=false --prerelease \
+            --title "Campaign $RUN" \
+            --notes "Results and log of $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID (status: ${{ needs.run.result }}). Parts: cat them, then tar xzf."
