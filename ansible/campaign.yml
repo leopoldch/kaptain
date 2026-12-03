@@ -1,0 +1,171 @@
+# A smoke test, then a campaign in the background on the master, as vagrant/experiments.sh does:
+#   ansible-playbook campaign.yml
+#   ansible-playbook campaign.yml -e experiments=even-5s -e "strategies='earliest-finish least-allocated'"
+# Its settings are the variables below (README.md). The LLM policies and priors take their key
+# from this machine's environment: OPENAI_API_KEY, or ANT_API_KEY for a claude- prior model.
+
+- name: Smoke test, then the campaign
+  hosts: master
+  become: true
+  vars_files: [vars/kaptain.yml]
+  vars:
+    experiments: even-5s even-2s
+    train_on: "{{ experiments }}"   # one training over them in turn, as Vagrant's default; "" trains each on itself
+    strategies: earliest-finish shortest-estimate least-allocated default-scheduler
+    seeds: 7 8 9 10 11
+    train_runs: 10
+    replicates: 1
+    validate_every: 0
+    extra_env: {}                   # more of campaign.sh's variables: EVAL_NODES, PRIORS, PRIOR_MODEL, KEXP_NODES...
+    llm_policies: "{{ strategies.split() | select('search', '-llm(-ef)?$') | list }}"
+    llm_prior: "{{ (extra_env.PRIORS | default('')).split() | select('match', 'llm') | list | length > 0 }}"
+    prior_key: "{{ 'ANT_API_KEY' if (extra_env.PRIOR_MODEL | default('')).startswith('claude-') else 'OPENAI_API_KEY' }}"
+    needed_keys: "{{ ((['OPENAI_API_KEY'] if llm_policies | length > 0 else []) + ([prior_key] if llm_prior else [])) | unique }}"
+    env_file: /run/kaptain/env
+    kexp_env:
+      KEXP_KUBECTL: "{{ kubectl_stdin | join(' ') }}"
+      KAPTAIN_CTR: "{{ ctr_stdin | join(' ') }}"
+      KAPTAIN_MASTER: "{{ this_node_name }}"
+  tasks:
+    - name: Services
+      ansible.builtin.service_facts:
+
+    - name: No campaign running (stop it first - systemctl stop kaptain-campaign)
+      ansible.builtin.assert:
+        that: ansible_facts.services.get('kaptain-campaign.service', {}).get('state') != 'running'
+        quiet: true
+
+    - name: The keys the LLM policies or priors need, in this machine's environment
+      ansible.builtin.assert:
+        that: lookup('ansible.builtin.env', item) | length > 0
+        fail_msg: "{{ item }} is not set in this machine's environment."
+        quiet: true
+      loop: "{{ needed_keys }}"
+
+    - name: This campaign
+      ansible.builtin.set_fact:
+        campaign_id: "{{ now(utc=true, fmt='%Y%m%dt%H%M%Sz') }}"
+
+    - name: Its folder
+      ansible.builtin.file:
+        path: "{{ results_dir }}/{{ campaign_id }}/campaign"
+        state: directory
+        mode: "0755"
+
+    - name: The keys' folder, root only, gone at reboot
+      ansible.builtin.file:
+        path: "{{ env_file | dirname }}"
+        state: directory
+        mode: "0700"
+
+    # Rewritten every time: no key is left over from a campaign that needed one.
+    - name: The keys this campaign needs, root only
+      ansible.builtin.copy:
+        dest: "{{ env_file }}"
+        mode: "0600"
+        content: |
+          # The API keys this campaign needs (campaign.yml): none if nothing follows.
+          {% for key in needed_keys %}
+          {{ key }}={{ lookup('ansible.builtin.env', key) }}
+          {% endfor %}
+      no_log: true
+
+    - name: What the campaign runs on
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "commit: $(git rev-parse HEAD)"
+        echo "master: $(uname -m), kernel $(uname -r)"
+        docker exec {{ k3s_container }} k3s --version | head -n 1
+        docker --version
+        echo
+        {{ k }} get nodes -o wide -L kaptain.io/experiment-node
+        echo
+        {{ k }} get nodes -o custom-columns='NODE:.metadata.name,ARCH:.status.nodeInfo.architecture,CPU:.status.capacity.cpu,MEMORY:.status.capacity.memory'
+      args:
+        chdir: "{{ kaptain_dir }}"
+        executable: /bin/bash
+      vars:
+        k: "{{ kubectl | join(' ') }}"
+      register: platform
+      changed_when: false
+
+    # Written by Ansible, not the shell: the settings may hold characters the shell would read.
+    - name: Kept next to its runs
+      ansible.builtin.copy:
+        dest: "{{ results_dir }}/{{ campaign_id }}/environment.txt"
+        mode: "0644"
+        content: |
+          started: {{ campaign_id }}
+          experiments: {{ experiments }}
+          train_on: {{ train_on }}
+          strategies: {{ strategies }}
+          seeds: {{ seeds }}; train_runs: {{ train_runs }}; replicates: {{ replicates }}; validate_every: {{ validate_every }}
+          extra_env: {{ extra_env | to_json }}
+          {{ platform.stdout }}
+
+    - name: Leftovers cleaned, least-allocated deployed
+      ansible.builtin.shell: python3 workloads/kexp.py cleanup && bash deploy-policy.sh least-allocated
+      args:
+        chdir: "{{ kaptain_dir }}"
+      environment: "{{ kexp_env }}"
+      async: 3600                   # long: polled, not held on one SSH connection
+      poll: 15
+      changed_when: true
+
+    - name: Smoke tests
+      ansible.builtin.command:
+        argv: [python3, workloads/kexp.py, run, "{{ item }}", --out, "{{ results_dir }}/{{ campaign_id }}/smoke"]
+        chdir: "{{ kaptain_dir }}"
+      environment: "{{ kexp_env | combine({'KEXP_RUN_ID': 'smoke'}) }}"
+      loop: [smoke, smoke-stress]
+      async: 3600
+      poll: 15
+      changed_when: true
+
+    # kexp calls a run complete once its pods have finished, even if they all failed.
+    - name: Every smoke pod succeeded, placed by Kaptain's scheduler
+      ansible.builtin.shell: |
+        PYTHONPATH=workloads python3 - {{ results_dir }}/{{ campaign_id }}/smoke/{{ item }}-smoke <<'PY'
+        import json
+        import sys
+        from pathlib import Path
+
+        from kexp import read_decisions
+
+        run = Path(sys.argv[1])
+        phases = [pod["status"]["phase"] for pod in json.loads((run / "pods.json").read_text())["items"]]
+        decisions = read_decisions(run) or []
+        fallbacks = sum(1 for decision in decisions if decision["fallback"])
+        if not phases or set(phases) != {"Succeeded"} or not decisions or fallbacks:
+            sys.exit(f"Smoke test failed, {run}: pods {phases}, {len(decisions)} decisions, {fallbacks} fallbacks")
+        PY
+      args:
+        chdir: "{{ kaptain_dir }}"
+      loop: [smoke, smoke-stress]
+      changed_when: false
+
+    - name: The campaign's settings
+      ansible.builtin.set_fact:
+        campaign_env: >-
+          {{ kexp_env | combine(extra_env) | combine({
+               'EXPERIMENTS': experiments, 'TRAIN_ON': train_on, 'STRATEGIES': strategies,
+               'SEEDS': seeds | string, 'TRAIN_RUNS': train_runs | string, 'REPLICATES': replicates | string,
+               'VALIDATE_EVERY': validate_every | string, 'RUN': campaign_id,
+               'OUT': results_dir ~ '/' ~ campaign_id ~ '/campaign', 'PLOTS': '1', 'HOME': '/root'}) }}
+
+    - name: The campaign, in the background
+      ansible.builtin.command:
+        argv: >-
+          {{ ['systemd-run', '--unit=kaptain-campaign', '--collect', '--working-directory=' ~ kaptain_dir,
+              '--property=EnvironmentFile=-' ~ env_file]
+             + campaign_env | dict2items | map(attribute='key') | map('regex_replace', '^', '--setenv=')
+               | zip(campaign_env | dict2items | map(attribute='value') | map('string')) | map('join', '=') | list
+             + ['bash', 'workloads/campaign.sh'] }}
+      changed_when: true
+
+    - name: Where to follow it
+      ansible.builtin.debug:
+        msg:
+          - "Smoke test passed. Campaign started in the background: {{ results_dir }}/{{ campaign_id }}/campaign/"
+          - "Follow it on the master: journalctl -fu kaptain-campaign"
+          - "When it ends, copy it here: ansible-playbook results.yml -e campaign={{ campaign_id }}"

@@ -1,0 +1,100 @@
+# Removes what site.yml installed, to start again from nothing or to take workers out:
+#   ansible-playbook reset.yml -e confirm=yes                   # the whole cluster
+#   ansible-playbook reset.yml -e confirm=yes --limit jetson    # one worker
+# Kept: the results and the code on the master, Docker, the registry caches and chrony. On a
+# worker, K3s's uninstall script also deletes /var/lib/kubelet and /var/lib/cni: on a node that
+# another Kubernetes agent shares (KubeEdge's EdgeCore...), keep it out with --limit.
+
+- name: Confirmation, and no campaign running
+  hosts: master:workers
+  gather_facts: false
+  vars_files: [vars/kaptain.yml]
+  tasks:
+    - name: Confirmed with -e confirm=yes
+      ansible.builtin.assert:
+        that: confirm | default('') == 'yes'
+        fail_msg: This removes K3s and its data from the nodes in this run. Run it again with -e confirm=yes.
+        quiet: true
+      run_once: true  # noqa: run-once[task]
+
+    - name: Services on the master
+      ansible.builtin.service_facts:
+      delegate_to: "{{ groups.master[0] }}"
+      delegate_facts: true
+      run_once: true  # noqa: run-once[task]
+
+    - name: No campaign running on the master (stop it first - systemctl stop kaptain-campaign)
+      ansible.builtin.assert:
+        that: hostvars[groups.master[0]].ansible_facts.services.get('kaptain-campaign.service', {}).get('state') != 'running'
+        quiet: true
+      run_once: true  # noqa: run-once[task]
+
+- name: Workers - out of the cluster, K3s removed
+  hosts: workers
+  become: true
+  vars_files: [vars/kaptain.yml]
+  handlers:
+    - name: Restart timesyncd
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        state: restarted
+  tasks:
+    - name: Out of the cluster, if it is up
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['delete', 'node', this_node_name, '--ignore-not-found', '--wait=false'] }}"
+      delegate_to: "{{ groups.master[0] }}"
+      register: deleted
+      changed_when: "'deleted' in deleted.stdout"
+      failed_when: false
+
+    - name: K3s's uninstall script
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-agent-uninstall.sh
+      register: uninstall
+
+    - name: Installed by site.yml, or not there at all
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_bin
+
+    - name: An agent installed another way is not removed
+      ansible.builtin.fail:
+        msg: "{{ inventory_hostname }} has K3s without k3s-agent-uninstall.sh: run site.yml first, which installs it, or remove it yourself."
+      when: k3s_bin.stat.exists and not uninstall.stat.exists
+
+    - name: The agent, its pods, network, data and files, removed by K3s's uninstall script
+      ansible.builtin.command: /usr/local/bin/k3s-agent-uninstall.sh
+      when: uninstall.stat.exists
+      changed_when: true
+
+    - name: The clock no longer from the master
+      ansible.builtin.file:
+        path: /etc/systemd/timesyncd.conf.d/kaptain.conf
+        state: absent
+      notify: Restart timesyncd
+
+    - name: The downloads
+      ansible.builtin.file:
+        path: "{{ cache_dir }}"
+        state: absent
+
+- name: Master - the K3s server and its data removed
+  hosts: master
+  become: true
+  vars_files: [vars/kaptain.yml]
+  tasks:
+    - name: The K3s server's container and its data
+      ansible.builtin.shell: |
+        out=''
+        docker rm -f {{ k3s_container }} >/dev/null 2>&1 && out+=' container'
+        docker volume rm {{ k3s_container }}-data >/dev/null 2>&1 && out+=' data'
+        echo "removed:$out"
+      args:
+        executable: /bin/bash
+      register: server_removed
+      changed_when: server_removed.stdout != 'removed:'
+
+    - name: The agent token
+      ansible.builtin.file:
+        path: /etc/kaptain
+        state: absent

@@ -1,0 +1,56 @@
+# Loaded by every playbook. These values are fixed for this repository: your own settings go in
+# the inventory (inventory.example.yml lists them).
+
+# The scheduler plugin is compiled against this Kubernetes version.
+k3s_version: v1.31.0+k3s1
+
+# Pinned by digest, as the repository's own images: a tag can move.
+k3s_image: rancher/k3s:v1.31.0-k3s1@sha256:5c200b70375f632a77863b3f16072d4e6b4e3a87400b36d74614eecc63304deb
+registry_image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+
+# The workers' K3s: the release's binary, checked against the release's checksums, and K3s's own
+# install script at that version, checked against this hash. The script writes the agent's unit,
+# k3s-killall.sh and k3s-agent-uninstall.sh.
+k3s_release: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_version | urlencode }}"
+k3s_install_url: "https://raw.githubusercontent.com/k3s-io/k3s/{{ k3s_version | urlencode }}/install.sh"
+k3s_install_sha256: f60c3d8940dfc896f7d83aaf57726c91cf21afc4bca40036472df108d9700b4b
+k3s_assets:                         # by `uname -m`
+  x86_64: { binary: k3s, sums: sha256sum-amd64.txt }
+  aarch64: { binary: k3s-arm64, sums: sha256sum-arm64.txt }
+  armv7l: { binary: k3s-armhf, sums: sha256sum-arm.txt }
+
+uv_version: 0.12.23                 # as vagrant/master.sh: it draws the campaign's plots
+
+# As on our master: K3s server in this Docker container, its API also at this address. The
+# repository's scripts and workflows reach the cluster this way by default (deploy-policy.sh,
+# kexp.py, cluster-diagnostic.yml).
+k3s_container: kaptain-k3s
+api_alias: 10.50.0.1
+kubectl: [docker, exec, "{{ k3s_container }}", kubectl, "--server=https://{{ api_alias }}:6443"]
+# With -i, only for the commands that read stdin: without stdin to read, docker exec -i waits
+# forever on the one Ansible leaves open.
+kubectl_stdin: [docker, exec, -i, "{{ k3s_container }}", kubectl, "--server=https://{{ api_alias }}:6443"]
+ctr_stdin: [docker, exec, -i, "{{ k3s_container }}", ctr]
+
+# For the workers without Internet (offline: true): pull-through caches of these registries on
+# the master. The repository's images and K3s's own all come from them.
+mirrors:
+  docker.io: { container: kaptain-mirror-dockerhub, port: 5000, upstream: "https://registry-1.docker.io" }
+  ghcr.io: { container: kaptain-mirror-ghcr, port: 5001, upstream: "https://ghcr.io" }
+
+# Services that turn swap on at boot, masked on the experiment nodes: Raspberry Pi OS before
+# Bookworm, the Jetsons (JetPack), zram-tools.
+swap_services: [dphys-swapfile.service, nvzramconfig.service, zramswap.service]
+
+kaptain_dir: /opt/kaptain           # the code, on the master
+results_dir: /var/lib/kaptain/results
+cache_dir: /var/cache/kaptain       # the downloads, on every node
+
+# A node's name in the cluster: node_name from the inventory, or its hostname, lowercased as
+# Kubernetes wants.
+this_node_name: "{{ node_name | default(ansible_facts.hostname | lower) }}"
+
+# Your settings, from the inventory or -e, with their defaults.
+code_repo: "{{ kaptain_repo | default('https://github.com/leopoldch/kaptain.git') }}"
+code_version: "{{ kaptain_version | default('mainline') }}"
+server_args: "{{ k3s_server_args | default([]) }}"

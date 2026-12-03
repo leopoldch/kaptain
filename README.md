@@ -262,6 +262,22 @@ python3 workloads/ktable.py campaign-45427468521-1/results
 On the real cluster, campaigns start from **Actions → Run campaign**, and archive themselves
 in a release when they end.
 
+## Reproduce on your machines
+
+Ansible builds the same cluster on machines you have (VMs, Raspberry Pis, Jetsons) and runs
+campaigns on it. Unlike Vagrant's imitation, a real Pi is slow on disk and memory too. You need
+Ansible on your machine, and SSH and `sudo` without a password on the nodes.
+
+```bash
+cd ansible
+cp inventory.example.yml inventory.yml   # then describe your machines
+ansible-playbook site.yml                # the cluster and Kaptain
+ansible-playbook campaign.yml            # a smoke test, then the campaign in the background
+```
+
+[ansible/README.md](ansible/README.md) explains the inventory, how to add a device or take one
+out, and what each playbook does.
+
 ## More
 
 - [DESIGN.md](DESIGN.md): how the scheduler plugin and the decider work, every policy, the
