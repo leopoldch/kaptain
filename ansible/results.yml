@@ -1,0 +1,50 @@
+# Copies the master's results into this repository's results/:
+#   ansible-playbook results.yml                                # every campaign
+#   ansible-playbook results.yml -e campaign=20261201t111739z   # one campaign's folder
+
+- name: Results from the master
+  hosts: master
+  vars_files: [vars/kaptain.yml]
+  vars:
+    campaign: ""
+    local: "{{ playbook_dir }}/../results"
+  tasks:
+    # A folder, not a file: in /tmp, root may not write into a file of another user's.
+    - name: A private folder for the archive
+      ansible.builtin.tempfile:
+        state: directory
+      register: tmp
+
+    - name: Packed on the master, then given to the login user
+      ansible.builtin.shell: |
+        set -e
+        tar czf {{ archive }} -C {{ results_dir }} {{ campaign | default('.', true) | quote }}
+        chown {{ ansible_facts.user_id }} {{ archive }}
+      vars:
+        archive: "{{ tmp.path }}/results.tar.gz"
+      become: true
+      changed_when: true
+
+    # Without become: fetch reads the file directly, not through slurp.
+    - name: Copied here
+      ansible.builtin.fetch:
+        src: "{{ tmp.path }}/results.tar.gz"
+        dest: "{{ local }}/kaptain-results.tar.gz"
+        flat: true
+
+    - name: Unpacked here
+      ansible.builtin.unarchive:
+        src: "{{ local }}/kaptain-results.tar.gz"
+        dest: "{{ local }}"
+      delegate_to: localhost
+
+    - name: Archives removed
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      delegate_to: "{{ item.host }}"
+      loop:
+        - { host: "{{ inventory_hostname }}", path: "{{ tmp.path }}" }
+        - { host: localhost, path: "{{ local }}/kaptain-results.tar.gz" }
+      loop_control:
+        label: "{{ item.path }}"

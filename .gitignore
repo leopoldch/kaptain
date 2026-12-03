@@ -19,6 +19,9 @@ venv/
 # Vagrant: the VMs' state and the cluster's token
 .vagrant/
 
+# Ansible: your machines' addresses and users
+ansible/inventory.yml
+
 # Go
 /tmp/
 *.test

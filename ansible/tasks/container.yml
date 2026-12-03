@@ -1,0 +1,16 @@
+# One Docker container, recreated when its image, options or command change; its named volumes,
+# and so its data, are kept. Variables: container, image, options and command (lists).
+- name: Container {{ container }}
+  ansible.builtin.shell: |
+    have=$(docker inspect --format '{% raw %}{{ index .Config.Labels "kaptain.config" }}{% endraw %}' {{ container | quote }} 2>/dev/null)
+    [[ $have == {{ config }} ]] && exit 0
+    docker rm -f {{ container | quote }} >/dev/null 2>&1
+    docker run -d --name {{ container | quote }} --restart unless-stopped --label kaptain.config={{ config }} \
+      {{ options | map('quote') | join(' ') }} {{ image | quote }} {{ command | map('quote') | join(' ') }} >/dev/null || exit 1
+    echo started
+  args:
+    executable: /bin/bash
+  vars:
+    config: "{{ ([image] + options + command) | join(' ') | hash('sha1') }}"
+  register: container_run
+  changed_when: "'started' in container_run.stdout"

@@ -1,0 +1,693 @@
+# The cluster, then Kaptain on it. Run it again at any time: what is in place is left as it is.
+# See what it would change first with --check --diff. README.md describes each step.
+
+- name: Every node - its settings, checks, no swap on the experiment nodes
+  hosts: master:workers
+  become: true
+  vars_files: [vars/kaptain.yml]
+  tasks:
+    - name: One master, at least one worker, none in both
+      ansible.builtin.assert:
+        that:
+          - groups.master | default([]) | length == 1
+          - groups.workers | default([]) | length > 0
+          - groups.master | default([]) | intersect(groups.workers | default([])) | length == 0
+        fail_msg: The inventory needs one host in master, at least one in workers, and none in both (inventory.example.yml).
+        quiet: true
+      run_once: true  # noqa: run-once[task] (the default linear strategy runs it once, as meant)
+
+    - name: Services on the master
+      ansible.builtin.service_facts:
+      delegate_to: "{{ groups.master[0] }}"
+      delegate_facts: true
+      run_once: true  # noqa: run-once[task]
+
+    - name: No campaign running on the master (stop it first - systemctl stop kaptain-campaign)
+      ansible.builtin.assert:
+        that: hostvars[groups.master[0]].ansible_facts.services.get('kaptain-campaign.service', {}).get('state') != 'running'
+        quiet: true
+      run_once: true  # noqa: run-once[task]
+
+    - name: This node's settings, from the inventory or its facts
+      ansible.builtin.set_fact:
+        kaptain_node:
+          name: "{{ this_node_name }}"
+          ip: "{{ node_ip | default(ansible_facts.default_ipv4.address | default('')) }}"
+          experiment: "{{ experiment | default(false) | bool }}"
+          offline: "{{ offline | default(false) | bool }}"
+          enabled_at_boot: "{{ k3s_enabled_at_boot | default(true) | bool }}"
+
+    # Flannel carries the pods' traffic on this interface: on a device with Wi-Fi and Ethernet,
+    # the default route's may not be the one with the node's address.
+    - name: The interface holding its address
+      ansible.builtin.set_fact:
+        kaptain_node: "{{ kaptain_node | combine({'iface': iface}) }}"
+      vars:
+        iface: >-
+          {{ (ansible_facts.interfaces | map('replace', '-', '_') | select('in', ansible_facts)
+              | map('extract', ansible_facts) | selectattr('ipv4', 'defined')
+              | selectattr('ipv4.address', 'equalto', kaptain_node.ip) | map(attribute='device')
+              | list + [''])[0] }}
+
+    - name: Its address on one of its interfaces
+      ansible.builtin.assert:
+        that: kaptain_node.iface | length > 0
+        fail_msg: >-
+          '{{ kaptain_node.ip }}' is not an address of {{ inventory_hostname }}: set its node_ip to one of
+          {{ ansible_facts.all_ipv4_addresses | join(', ') }}.
+        quiet: true
+
+    - name: A valid name for Kubernetes
+      ansible.builtin.assert:
+        that: kaptain_node.name is regex('^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$')
+        fail_msg: >-
+          '{{ kaptain_node.name }}' is not a valid node name (lowercase letters, digits, '-' and '.'):
+          set its node_name in the inventory.
+        quiet: true
+
+    # K3s needs a default route, even one going nowhere: kube-proxy routes the services through it.
+    - name: A default route
+      ansible.builtin.assert:
+        that: ansible_facts.default_ipv4.interface is defined
+        fail_msg: >-
+          {{ inventory_hostname }} has no default route, which K3s needs: add one, even going nowhere
+          (ip route add blackhole default), and keep it across reboots.
+        quiet: true
+
+    - name: Node names unique in the cluster
+      ansible.builtin.assert:
+        that: names | unique | length == names | length
+        fail_msg: >-
+          Two nodes would have the same name in {{ names }}. Give each its own hostname, or set its
+          node_name in the inventory.
+        quiet: true
+      vars:
+        names: "{{ ansible_play_hosts | map('extract', hostvars, ['kaptain_node', 'name']) | list }}"
+      run_once: true  # noqa: run-once[task]
+
+    - name: Systemd, which runs K3s
+      ansible.builtin.assert:
+        that: ansible_facts.service_mgr == 'systemd'
+        fail_msg: "{{ inventory_hostname }} does not run systemd."
+        quiet: true
+
+    - name: Memory cgroup
+      ansible.builtin.shell: >-
+        grep -qw memory /sys/fs/cgroup/cgroup.controllers 2>/dev/null ||
+        awk '$1 == "memory" && $4 == 1 {found = 1} END {exit !found}' /proc/cgroups
+      register: memory_cgroup
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Memory cgroup on, which K3s needs
+      ansible.builtin.assert:
+        that: memory_cgroup.rc == 0
+        fail_msg: >-
+          {{ inventory_hostname }} has no memory cgroup: add cgroup_memory=1 cgroup_enable=memory to its
+          kernel command line (/boot/firmware/cmdline.txt on a Raspberry Pi), then reboot it.
+        quiet: true
+
+    - name: AVX
+      ansible.builtin.command: grep -qw avx /proc/cpuinfo
+      register: avx
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: kaptain_node.experiment | bool and ansible_facts.architecture == 'x86_64'
+
+    - name: AVX on the x86 experiment nodes, which stress-ng needs
+      ansible.builtin.assert:
+        that: avx.rc == 0
+        fail_msg: "{{ inventory_hostname }} has no AVX, which stress-ng needs (on a VM: give it the host's CPU type)."
+        quiet: true
+      when: kaptain_node.experiment | bool and ansible_facts.architecture == 'x86_64'
+
+    - name: Services
+      ansible.builtin.service_facts:
+      when: kaptain_node.experiment | bool
+
+    - name: Active swap units
+      ansible.builtin.command: systemctl list-units --type=swap --state=active --plain --no-legend  # noqa: command-instead-of-module
+      register: swap_units
+      changed_when: false
+      check_mode: false
+      when: kaptain_node.experiment | bool
+
+    - name: Swap off
+      ansible.builtin.command: swapoff -a
+      changed_when: true
+      when: kaptain_node.experiment | bool and ansible_facts.swaptotal_mb > 0
+
+    # Masked, not only off: a zram swap (Raspberry Pi OS) or a swap service (dphys-swapfile, the
+    # Jetsons' nvzramconfig) would turn it back on at the next boot.
+    - name: Swap kept off after a reboot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        masked: true
+      loop: >-
+        {{ swap_units.stdout_lines | default([]) | map('split') | map('first') | list
+           + swap_services | select('in', ansible_facts.services | default({})) | list }}
+      when: kaptain_node.experiment | bool
+
+    - name: Nor in fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s.*)$'
+        replace: '# \1'
+      when: kaptain_node.experiment | bool
+
+- name: Master - Docker, the API alias, K3s server in a container
+  hosts: master
+  become: true
+  vars_files: [vars/kaptain.yml]
+  vars:
+    # From the inventory, not this run's facts: also when the offline workers are left out of it.
+    any_offline: "{{ groups.workers | map('extract', hostvars) | map(attribute='offline', default=false) | map('bool') | select | list | length > 0 }}"
+  handlers:
+    - name: Restart the API alias
+      ansible.builtin.systemd_service:
+        name: kaptain-api-alias
+        state: restarted
+        daemon_reload: true
+    - name: Restart chrony
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: restarted
+  tasks:
+    - name: Debian or Ubuntu, for apt
+      ansible.builtin.assert:
+        that: ansible_facts.os_family == 'Debian'
+        fail_msg: The master must run Debian or Ubuntu.
+        quiet: true
+
+    - name: The server's flags, a list
+      ansible.builtin.assert:
+        that: server_args is sequence and server_args is not string
+        fail_msg: "k3s_server_args must be a list, e.g. [--cluster-init], not: {{ server_args }}"
+        quiet: true
+
+    - name: Git, Python and curl
+      ansible.builtin.apt:
+        name: [git, python3, curl]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Docker, installed or not
+      ansible.builtin.stat:
+        path: /usr/bin/docker
+      register: docker_bin
+
+    - name: Docker buildx, packaged by this distribution or not
+      ansible.builtin.command: apt-cache show docker-buildx
+      register: buildx_package
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not docker_bin.stat.exists
+
+    # Only when missing: a Docker already there (docker-ce) is kept. Without buildx (Debian 12),
+    # its version builds with the legacy builder.
+    - name: Docker, and buildx where packaged
+      ansible.builtin.apt:
+        name: "{{ ['docker.io'] + (['docker-buildx'] if buildx_package.rc | default(1) == 0 else []) }}"
+      when: not docker_bin.stat.exists
+
+    - name: Docker on, now and at boot
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: The download folder
+      ansible.builtin.file:
+        path: "{{ cache_dir }}"
+        state: directory
+        mode: "0755"
+      check_mode: false
+
+    - name: The uv version installed
+      ansible.builtin.command: /usr/local/bin/uv --version
+      register: uv
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: The uv tool, for the campaign's plots
+      when: uv.rc != 0 or (uv.stdout.split() + ['', ''])[1] != uv_version
+      vars:
+        uv_url: "https://github.com/astral-sh/uv/releases/download/{{ uv_version }}/uv-{{ ansible_facts.architecture }}-unknown-linux-gnu.tar.gz"
+      block:
+        - name: The uv tool, downloaded and checked
+          ansible.builtin.get_url:
+            url: "{{ uv_url }}"
+            checksum: "sha256:{{ uv_url }}.sha256"
+            dest: "{{ cache_dir }}/uv-{{ uv_version }}.tar.gz"
+            mode: "0644"
+            timeout: 60
+          register: uv_download
+          until: uv_download is succeeded
+          retries: 5
+          delay: 5
+        - name: The uv tool, installed
+          ansible.builtin.unarchive:
+            src: "{{ cache_dir }}/uv-{{ uv_version }}.tar.gz"
+            dest: /usr/local/bin
+            remote_src: true
+            extra_opts: [--strip-components=1]
+          when: not ansible_check_mode  # nothing downloaded in a dry run
+
+    - name: The API alias, a unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kaptain-api-alias.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Kaptain: the API also at {{ api_alias }}, as on our cluster
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c 'ip addr show dev lo | grep -q "{{ api_alias }}/32" || ip addr add {{ api_alias }}/32 dev lo'
+          ExecStop=/bin/sh -c 'ip addr del {{ api_alias }}/32 dev lo || true'
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart the API alias
+
+    - name: The API alias, on now and at boot
+      ansible.builtin.systemd_service:
+        name: kaptain-api-alias
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: For the offline workers - time and image caches
+      when: any_offline | bool
+      block:
+        - name: Chrony
+          ansible.builtin.apt:
+            name: chrony
+        - name: Chrony's conf.d folder
+          ansible.builtin.file:
+            path: /etc/chrony/conf.d
+            state: directory
+            mode: "0755"
+        - name: Chrony reads it
+          ansible.builtin.lineinfile:
+            path: /etc/chrony/chrony.conf
+            line: confdir /etc/chrony/conf.d
+          notify: Restart chrony
+        - name: Chrony serves time to the master's network
+          ansible.builtin.copy:
+            dest: /etc/chrony/conf.d/kaptain-lan.conf
+            mode: "0644"
+            content: "allow {{ net.network }}/{{ net.prefix }}\n"
+          vars:
+            net: "{{ ansible_facts[kaptain_node.iface | replace('-', '_')].ipv4 }}"
+          notify: Restart chrony
+        - name: Pull-through caches of the registries
+          ansible.builtin.include_tasks: tasks/container.yml
+          vars:
+            container: "{{ item.value.container }}"
+            image: "{{ registry_image }}"
+            options: [-p, "{{ kaptain_node.ip }}:{{ item.value.port }}:5000", -e, "REGISTRY_PROXY_REMOTEURL={{ item.value.upstream }}",
+                      -v, "{{ item.value.container }}-data:/var/lib/registry"]
+            command: []
+          loop: "{{ mirrors | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+
+    - name: The agent token's folder, root only
+      ansible.builtin.file:
+        path: /etc/kaptain
+        state: directory
+        mode: "0700"
+
+    # The workers join with this token: it lets a node join as an agent, not as a server, and does
+    # not decrypt the cluster's secrets as the server's own token does.
+    - name: The agent token, made once
+      ansible.builtin.copy:
+        dest: /etc/kaptain/agent-token
+        content: "{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=48) }}\n"
+        mode: "0600"
+        force: false
+      no_log: true
+
+    - name: K3s server
+      ansible.builtin.include_tasks: tasks/container.yml
+      vars:
+        container: "{{ k3s_container }}"
+        image: "{{ k3s_image }}"
+        options: [--privileged, --network, host, -v, "{{ k3s_container }}-data:/var/lib/rancher/k3s", -v, /etc/kaptain:/etc/kaptain:ro]
+        command: >-
+          {{ ['server', '--node-name', kaptain_node.name, '--node-ip', kaptain_node.ip, '--advertise-address', kaptain_node.ip,
+              '--tls-san', api_alias, '--tls-san', kaptain_node.ip, '--flannel-iface', kaptain_node.iface,
+              '--agent-token-file', '/etc/kaptain/agent-token'] + server_args }}
+
+    # A call made while the server starts can hang: each one has 20 s.
+    - name: API ready
+      ansible.builtin.command:
+        argv: "{{ ['timeout', '20'] + kubectl + ['get', '--raw=/readyz'] }}"
+      register: readyz
+      until: readyz.rc == 0
+      retries: 60
+      delay: 3
+      changed_when: false
+      check_mode: false
+
+    - name: Master node Ready
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['wait', '--for=condition=Ready', 'node/' + kaptain_node.name, '--timeout=60s'] }}"
+      register: master_ready
+      until: master_ready.rc == 0
+      retries: 10
+      delay: 5
+      changed_when: false
+      check_mode: false
+
+    # K3s's form of it, with a hash of the cluster's CA: the agents check they join the right server.
+    - name: The agents' join token
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ k3s_container }}", cat, /var/lib/rancher/k3s/server/agent-token]
+      register: agent_token
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+- name: Workers - K3s agents
+  hosts: workers
+  become: true
+  vars_files: [vars/kaptain.yml]
+  vars:
+    master: "{{ groups.master[0] }}"
+    asset: "{{ k3s_assets[ansible_facts.architecture] }}"
+    k3s_files:
+      - url: "{{ k3s_release }}/{{ asset.binary }}"
+        checksum: "sha256:{{ k3s_release }}/{{ asset.sums }}"
+        name: "{{ asset.binary }}-{{ k3s_version }}"
+        dest: /usr/local/bin/k3s
+      - url: "{{ k3s_install_url }}"
+        checksum: "sha256:{{ k3s_install_sha256 }}"
+        name: "k3s-install-{{ k3s_version }}.sh"
+        dest: "{{ cache_dir }}/k3s-install.sh"
+    controller_cache: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/kaptain-ansible"
+  handlers:
+    - name: Restart the agent
+      ansible.builtin.systemd_service:
+        name: k3s-agent
+        state: restarted
+        daemon_reload: true
+    - name: Restart timesyncd
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        state: restarted
+  tasks:
+    - name: The master in this run
+      ansible.builtin.assert:
+        that: hostvars[master].agent_token is defined
+        fail_msg: "The workers join through the master: run site.yml with it, e.g. --limit {{ master }},{{ inventory_hostname }}."
+        quiet: true
+
+    - name: A K3s release for this architecture
+      ansible.builtin.assert:
+        that: ansible_facts.architecture in k3s_assets
+        fail_msg: "K3s has no release for {{ ansible_facts.architecture }} ({{ inventory_hostname }})."
+        quiet: true
+
+    - name: The address of the cluster's node by this name, if any
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['get', 'node', kaptain_node.name, '--ignore-not-found', '-o', 'jsonpath=' + jsonpath] }}"
+      vars:
+        jsonpath: '{.status.addresses[?(@.type=="InternalIP")].address}'
+      delegate_to: "{{ master }}"
+      register: same_name
+      changed_when: false
+      check_mode: false
+
+    - name: No other machine in the cluster under this name
+      ansible.builtin.assert:
+        that: same_name.stdout in ['', kaptain_node.ip]
+        fail_msg: >-
+          The cluster already has a node named {{ kaptain_node.name }}, at {{ same_name.stdout }}: rename
+          {{ inventory_hostname }} (hostnamectl set-hostname, or node_name), or take the other out
+          (reset.yml --limit) if it is gone.
+        quiet: true
+
+    - name: Folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: ["{{ cache_dir }}", /etc/rancher/k3s]
+      check_mode: false             # the downloads need them, also in a dry run
+
+    - name: K3s binary and install script
+      ansible.builtin.include_tasks: tasks/k3s-files.yml
+
+    - name: Services
+      ansible.builtin.service_facts:
+
+    - name: Offline - clock from the master, images through its caches
+      when: kaptain_node.offline | bool
+      block:
+        - name: Offline - timesyncd's conf.d folder
+          ansible.builtin.file:
+            path: /etc/systemd/timesyncd.conf.d
+            state: directory
+            mode: "0755"
+          when: "'systemd-timesyncd.service' in ansible_facts.services"
+        - name: Offline - the clock from the master
+          ansible.builtin.copy:
+            dest: /etc/systemd/timesyncd.conf.d/kaptain.conf
+            mode: "0644"
+            content: "[Time]\nNTP={{ hostvars[master].kaptain_node.ip }}\n"
+          when: "'systemd-timesyncd.service' in ansible_facts.services"
+          notify: Restart timesyncd
+        - name: Offline - no timesyncd here, so set its clock to the master's yourself
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }} does not run systemd-timesyncd: point its clock at {{ hostvars[master].kaptain_node.ip }}."
+          when: "'systemd-timesyncd.service' not in ansible_facts.services"
+        - name: Offline - images through the master's caches
+          ansible.builtin.copy:
+            dest: /etc/rancher/k3s/registries.yaml
+            mode: "0644"
+            content: |
+              mirrors:
+              {% for registry, mirror in mirrors.items() %}
+                {{ registry }}:
+                  endpoint: ["http://{{ hostvars[master].kaptain_node.ip }}:{{ mirror.port }}"]
+              {% endfor %}
+          notify: Restart the agent
+
+    - name: Online - neither clock nor images through the master
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop:
+        - { path: /etc/systemd/timesyncd.conf.d/kaptain.conf, handler: Restart timesyncd }
+        - { path: /etc/rancher/k3s/registries.yaml, handler: Restart the agent }
+      loop_control:
+        label: "{{ item.path }}"
+      when: not kaptain_node.offline | bool
+      notify: "{{ item.handler }}"
+
+    - name: The join token, root only
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/agent-token
+        content: "{{ hostvars[master].agent_token.stdout }}\n"
+        mode: "0600"
+      no_log: true
+      notify: Restart the agent
+
+    # K3s's own install script, offline: the binary is in place. It writes the unit and its env
+    # file, k3s-killall.sh and k3s-agent-uninstall.sh. It also disables the unit each time, so it
+    # runs only when what it is given changed, which a stamp next to the token records.
+    - name: The agent's unit, through K3s's install script
+      ansible.builtin.shell: |
+        set -eo pipefail
+        stamp=/etc/rancher/k3s/install-stamp
+        if [[ -f /etc/systemd/system/k3s-agent.service && -f /etc/systemd/system/k3s-agent.service.env &&
+              $(cat "$stamp" 2>/dev/null) == {{ inputs }} ]]; then
+          exit 0
+        fi
+        sh {{ cache_dir }}/k3s-install.sh {{ agent_args | map('quote') | join(' ') }} >/dev/null
+        echo {{ inputs }} > "$stamp"
+        echo changed
+      args:
+        executable: /bin/bash
+      environment:
+        K3S_URL: "{{ k3s_url }}"
+        K3S_TOKEN_FILE: /etc/rancher/k3s/agent-token
+        INSTALL_K3S_SKIP_DOWNLOAD: "true"
+        INSTALL_K3S_SKIP_ENABLE: "true"
+        INSTALL_K3S_SKIP_START: "true"
+      vars:
+        k3s_url: "https://{{ hostvars[master].kaptain_node.ip }}:6443"
+        agent_args: [agent, --node-name, "{{ kaptain_node.name }}", --node-ip, "{{ kaptain_node.ip }}", --flannel-iface, "{{ kaptain_node.iface }}"]
+        inputs: "{{ ([k3s_install_sha256, k3s_url] + agent_args) | join(' ') | hash('sha1') }}"
+      register: agent_unit
+      changed_when: "'changed' in agent_unit.stdout"
+      notify: Restart the agent
+
+    - name: Before the agent starts (before_agent, from the inventory)
+      ansible.builtin.shell: "{{ before_agent }}"  # noqa: command-instead-of-shell (a command of the user, shell syntax allowed)
+      changed_when: true
+      when: before_agent is defined and ansible_facts.services.get('k3s-agent.service', {}).get('state') != 'running'
+
+    - name: The agent on, and at boot unless k3s_enabled_at_boot is false
+      ansible.builtin.systemd_service:
+        name: k3s-agent
+        state: started
+        enabled: "{{ kaptain_node.enabled_at_boot | bool }}"
+        daemon_reload: true
+
+- name: Master - every node in and labelled, Kaptain built and deployed
+  hosts: master
+  become: true
+  vars_files: [vars/kaptain.yml]
+  vars:
+    nodes: "{{ groups.all | map('extract', hostvars) | selectattr('kaptain_node', 'defined') | map(attribute='kaptain_node') | list }}"
+    label: kaptain.io/experiment-node
+  tasks:
+    # Ready alone could be what a node reported before its agent restarted: its lease, renewed
+    # every 10 s by a live agent, must also be newer than this step.
+    - name: Every node Ready, its agent heard from now
+      ansible.builtin.shell: |
+        since=$(date +%s)
+        for _ in $(seq 1 60); do
+          waiting=''
+          for node in {{ nodes | map(attribute='name') | map('quote') | join(' ') }}; do
+            ready=$({{ k }} get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+            renew=$({{ k }} -n kube-node-lease get lease "$node" -o jsonpath='{.spec.renewTime}' 2>/dev/null)
+            if [[ $ready != True || -z $renew ]] || (( $(date -d "$renew" +%s) <= since )); then
+              waiting+=" $node"
+            fi
+          done
+          [[ -z $waiting ]] && exit 0
+          sleep 5
+        done
+        echo "Not Ready, or not heard from in 5 minutes:$waiting" >&2
+        exit 1
+      args:
+        executable: /bin/bash
+      vars:
+        k: "{{ (['timeout', '20'] + kubectl) | join(' ') }}"
+      changed_when: false
+      when: not ansible_check_mode  # new nodes are not there in a dry run
+
+    - name: Every node schedulable
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['uncordon', item.name] }}"
+      loop: "{{ nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: uncordon
+      changed_when: "'already uncordoned' not in uncordon.stdout"
+
+    - name: The experiment nodes labelled, the others not
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['label', 'node', item.name, label + ('=true' if item.experiment | bool else '-'), '--overwrite'] }}"
+      loop: "{{ nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: labelled
+      changed_when: labelled.stdout is regex('^node/[^ ]+ (labeled|unlabeled)$')
+
+    - name: The code, at kaptain_version
+      ansible.builtin.git:
+        repo: "{{ code_repo }}"
+        version: "{{ code_version }}"
+        dest: "{{ kaptain_dir }}"
+        force: true
+      register: code
+
+    # Tagged with their commit, and built only when K3s lacks that commit's images: a rebuild gets
+    # a new ID (BuildKit's metadata) even with nothing changed. A new commit is a new tag, so the
+    # pods restart on the new code, and the scheduler's tag names it in each run's report.
+    - name: Images built and imported into K3s
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker exec {{ k3s_container }} ctr images ls -q | grep -x docker.io/library/{{ item }}:{{ code.after }} >/dev/null && exit 0
+        docker build -q -t {{ item }}:{{ code.after }} {{ dir[item] }} >/dev/null
+        docker save {{ item }}:{{ code.after }} | {{ ctr_stdin | join(' ') }} images import - >/dev/null
+        echo imported
+      args:
+        chdir: "{{ kaptain_dir }}"
+        executable: /bin/bash
+      vars:
+        dir: { kaptain-scheduler: plugin/, kaptain-decider: bridge/ }
+      loop: [kaptain-scheduler, kaptain-decider]
+      async: 3600                   # long: polled, not held on one SSH connection
+      poll: 15
+      register: images
+      changed_when: "'imported' in images.stdout"
+      when: not ansible_check_mode  # the code is not cloned in a dry run
+
+    # The images set before applying: applied as :dev and changed after, the pods would restart at
+    # each run. A policy deployed since by deploy-policy.sh is put back to this one.
+    - name: Manifests applied
+      ansible.builtin.shell: |
+        set -uo pipefail
+        manifest=$(sed -E 's#image: (kaptain-(scheduler|decider)):dev#image: \1:{{ code.after }}#' {{ item }})
+        {{ k }} diff -f - <<< "$manifest" >/dev/null
+        case $? in
+          0) ;;
+          1) {{ k }} apply -f - <<< "$manifest" && echo applied ;;
+          *) exit 1 ;;
+        esac
+      args:
+        chdir: "{{ kaptain_dir }}"
+        executable: /bin/bash
+      vars:
+        k: "{{ kubectl_stdin | join(' ') }}"
+      loop: [k8s/decider-rbac.yaml, k8s/decider.yaml, k8s/scheduler-plugin-config.yaml, k8s/scheduler-plugin.yaml]
+      register: applied
+      changed_when: "'applied' in applied.stdout"
+      when: not ansible_check_mode
+
+    # deploy-policy.sh gives the decider the API keys an LLM policy needs; site.yml, which puts back
+    # the baseline policy, takes them away.
+    - name: No API key left in the decider
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['-n', 'kube-system', 'set', 'env', 'deployment/kaptain-decider', 'OPENAI_API_KEY-', 'ANT_API_KEY-'] }}"
+      register: keys_removed
+      changed_when: "'env updated' in keys_removed.stdout"
+      when: not ansible_check_mode
+
+    - name: Decider and scheduler running
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['-n', 'kube-system', 'rollout', 'status', 'deployment/' + item, '--timeout=300s'] }}"
+      loop: [kaptain-decider, kaptain-scheduler]
+      changed_when: false
+      when: not ansible_check_mode
+
+    # A commit's image identical to an older one's (the plugin unchanged) shares its digest: the
+    # pods' status may then name the older tag, which each run's report records as the commit.
+    # Only this commit's tags are kept; deploy-policy.sh's own decider tags are left to it.
+    - name: Older commits' Kaptain images out of K3s
+      ansible.builtin.shell: |
+        set -o pipefail
+        docker exec {{ k3s_container }} ctr images ls -q |
+          { grep -E '^docker.io/library/kaptain-(scheduler|decider):[0-9a-f]{40}$' || true; } |
+          { grep -v ':{{ code.after }}$' || true; } |
+          while read -r ref; do
+            docker exec {{ k3s_container }} ctr images rm "$ref" >/dev/null && echo "removed $ref"
+          done
+      args:
+        executable: /bin/bash
+      register: old_images
+      changed_when: "'removed' in old_images.stdout"
+      when: not ansible_check_mode
+
+    - name: The cluster
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['get', 'nodes', '-o', 'wide', '-L', label] }}"
+      register: cluster
+      changed_when: false
+      check_mode: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ cluster.stdout_lines + ['Code: ' + code.after] }}"
