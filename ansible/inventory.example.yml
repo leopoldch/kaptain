@@ -1,0 +1,35 @@
+# Copy to inventory.yml, then describe your machines. One master, any number of workers.
+# Ansible reaches each one over SSH as ansible_user, who needs sudo without a password.
+all:
+  vars:
+    # Settings, all optional (README.md, "Settings"):
+    # kaptain_version: 583a1e66bf7d     # a commit, branch or tag; mainline by default
+    # kaptain_repo: https://github.com/leopoldch/kaptain.git
+    # k3s_server_args: [--disable=traefik]  # more K3s server flags (an HDD master: README.md)
+  children:
+    master:
+      hosts:
+        master:
+          ansible_host: 192.168.1.10
+          ansible_user: ubuntu
+          # experiment: true            # its pods too: off by default on the master
+    workers:
+      vars:
+        experiment: true                # experiment pods run on the workers
+      hosts:
+        vm-big:
+          ansible_host: 192.168.1.11
+          ansible_user: ubuntu
+        vm-small:
+          ansible_host: 192.168.1.12
+          ansible_user: ubuntu
+        jetson:                         # Jetson Orin Nano, JetPack 6
+          ansible_host: 192.168.1.13
+          ansible_user: jetson
+          # node_ip: 192.168.1.13       # with both Wi-Fi and Ethernet: the address the cluster uses
+        raspberrypi:                    # Raspberry Pi 5, Raspberry Pi OS
+          ansible_host: 192.168.1.14
+          ansible_user: pi
+          # offline: true               # no Internet: K3s, the clock and images through the master
+          # k3s_enabled_at_boot: false  # the agent does not start with the machine
+          # before_agent: systemctl stop edgecore  # a command run before the agent starts

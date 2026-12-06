@@ -1,0 +1,71 @@
+# The K3s binary and install script on this worker, both checked. A worker with Internet
+# downloads them itself; an offline one gets them through the master, which has Internet, and
+# the machine running Ansible.
+- name: K3s files, downloaded and checked
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    checksum: "{{ item.checksum }}"
+    dest: "{{ item.dest }}"
+    mode: "0755"
+    timeout: 60
+  loop: "{{ k3s_files }}"
+  loop_control:
+    label: "{{ item.dest }}"
+  register: k3s_download
+  until: k3s_download is succeeded
+  retries: 5
+  delay: 5
+  when: not kaptain_node.offline | bool
+  notify: Restart the agent
+
+- name: Offline - K3s files through the master
+  when: kaptain_node.offline | bool
+  block:
+    - name: Offline - the master's download folder
+      ansible.builtin.file:
+        path: "{{ cache_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: "{{ groups.master[0] }}"
+      check_mode: false
+
+    - name: Offline - downloaded and checked on the master
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        checksum: "{{ item.checksum }}"
+        dest: "{{ cache_dir }}/{{ item.name }}"
+        mode: "0644"
+        timeout: 60
+      loop: "{{ k3s_files }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: k3s_master_download
+      until: k3s_master_download is succeeded
+      retries: 5
+      delay: 5
+      delegate_to: "{{ groups.master[0] }}"
+      throttle: 1                   # two offline workers would write the same files
+
+    - name: Offline - brought to the machine running Ansible
+      ansible.builtin.fetch:
+        src: "{{ cache_dir }}/{{ item.name }}"
+        dest: "{{ controller_cache }}/"
+        flat: true
+      loop: "{{ k3s_files }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: "{{ groups.master[0] }}"
+      become: false                 # the files are world-readable: read directly, not through slurp
+      throttle: 1
+      when: not ansible_check_mode  # nothing downloaded in a dry run
+
+    - name: Offline - installed on this worker
+      ansible.builtin.copy:
+        src: "{{ controller_cache }}/{{ item.name }}"
+        dest: "{{ item.dest }}"
+        mode: "0755"
+      loop: "{{ k3s_files }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      when: not ansible_check_mode
+      notify: Restart the agent
