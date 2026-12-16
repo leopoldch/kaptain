@@ -543,7 +543,8 @@ def node_bench():
             pod["spec"]["volumes"] = [{"name": "bench", "emptyDir": {}}]
             container = pod["spec"]["containers"][0]
             container.update(image=BENCH_IMAGE, command=["sh", "-c", BENCH_SCRIPT],
-                             resources={"requests": {"cpu": "1", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
+                             # A small request, or a 1-vCPU node, with less than 1000m allocatable, never takes it.
+                             resources={"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
                              securityContext={"allowPrivilegeEscalation": False},
                              volumeMounts=[{"name": "bench", "mountPath": "/bench"}])
             kubectl("create", "-f", "-", stdin=json.dumps(pod))
