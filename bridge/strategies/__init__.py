@@ -4,10 +4,10 @@ from .kaptain import VARIANT, EarliestFinish, FixedSlowedEstimate, Kaptain, Lear
 from .largest_cpu_capacity import LargestCPUCapacity
 from .least_allocated import LeastAllocated
 from .least_used import LeastUsed
-from .tarema import Tarema
+from .tarema import Tarema, TaremaWait
 
 _REGISTRY = {s.name: s for s in (DummyRandom, EarliestFinish, FixedSlowedEstimate, LargestCPUCapacity, LeastAllocated,
-                                    LearnedSlowedEstimate, LeastUsed, ShortestEstimate, Tarema)}
+                                    LearnedSlowedEstimate, LeastUsed, ShortestEstimate, Tarema, TaremaWait)}
 
 
 def get_strategy(name: str) -> SchedulingStrategy:

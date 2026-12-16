@@ -10,6 +10,11 @@
 #    in memory and disk, a gap no measured usage stands for.
 #    A task without ranks goes to the least loaded node, as Tarema does with a task never run.
 #    Its code (github.com/CRC-FONDA) needs Nextflow; this is its method, not its code.
+# tarema-wait pays for the measures: a node new to the campaign (not one of its training nodes)
+#    takes no pod until as long as its measure took has passed since the run started, as when it
+#    joins a cluster and is measured first. The load the measure puts on it is not counted.
+
+import time
 
 import numpy as np
 
@@ -116,3 +121,29 @@ class Tarema(SchedulingStrategy):
         order = sorted(self.ranks, key=lambda g: (gap[g], -sum(self.ranks[g].values())))
         place = {g: i for i, g in enumerate(order)}
         return {name: -2.0 * place[self.group[name]] + score for name, score in free.items()}
+
+
+class TaremaWait(Tarema):
+    """Tarema, each new node closed for as long as its measure took at the start of every run."""
+
+    name = "tarema-wait"
+    CLOSED = 100.0  # below any open node: a closed node takes a pod only when no open node fits
+
+    def __init__(self):
+        super().__init__()
+        self.opens = {}
+
+    def settle(self, phase, prior="", sheets=None, bench=None):
+        result = super().settle(phase, prior, sheets, bench)
+        if phase:  # before a run: its new nodes are measured from now
+            if not bench or any("seconds" not in b for b in bench.values()):
+                raise ValueError("tarema-wait: no measure durations (kexp.py bench)")
+            started = time.time()
+            self.opens = {n: started + b["seconds"] for n, b in bench.items() if b.get("new")}
+            result["closed_s"] = {n: bench[n]["seconds"] for n in self.opens}
+        return result
+
+    def scores(self, snapshot: dict) -> dict[str, float]:
+        now = time.time()
+        return {name: score - (self.CLOSED if now < self.opens.get(name, 0.0) else 0.0)
+                for name, score in super().scores(snapshot).items()}

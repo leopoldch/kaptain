@@ -491,7 +491,7 @@ BENCH_IMAGE = "alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776
 # Tarema's micro-benchmarks (Bader et al. 2021): sysbench CPU (primes, one thread, 10 s) and
 # memory (1 MiB blocks, one thread), then fio sequential and random write and read, direct I/O,
 # on the node's own disk (an emptyDir). A 256 MiB file, not their 4 GB: the Pi and the Jetson.
-# One line: cpu events/s, memory MiB/s, sequential KiB/s, random IOPS.
+# One line: cpu events/s, memory MiB/s, sequential KiB/s, random IOPS, and how long it took.
 BENCH_SCRIPT = r"""
 set -e
 # An index that did not download leaves the tools without their libraries: tried again, then
@@ -502,6 +502,7 @@ for base in https://dl-cdn.alpinelinux.org/alpine https://dl-cdn.alpinelinux.org
   sleep 10
 done
 command -v sysbench >/dev/null && command -v fio >/dev/null && command -v jq >/dev/null || { echo "apk failed:"; cat /tmp/apk.log; exit 1; }
+start=$(date +%s)  # the measure itself, not the install: a node would have the tools
 cpu=$(sysbench cpu --cpu-max-prime=20000 --threads=1 --time=10 run | awk '/events per second/ {print $4}')
 memory=$(sysbench memory --memory-block-size=1M --memory-total-size=100G --threads=1 --time=10 run | grep -o '[0-9.]* MiB/sec' | cut -d' ' -f1)
 engine=libaio
@@ -514,7 +515,7 @@ seq_write=$(f --rw=write --bs=1M --end_fsync=1 | jq '.jobs[0].write.bw')
 seq_read=$(f --rw=read --bs=1M | jq '.jobs[0].read.bw')
 rand_read=$(f --rw=randread --bs=4k | jq '.jobs[0].read.iops')
 rand_write=$(f --rw=randwrite --bs=4k --end_fsync=1 | jq '.jobs[0].write.iops')
-echo "bench cpu=$cpu memory=$memory seq_read=$seq_read seq_write=$seq_write rand_read=$rand_read rand_write=$rand_write engine=$engine direct=$direct"
+echo "bench cpu=$cpu memory=$memory seq_read=$seq_read seq_write=$seq_write rand_read=$rand_read rand_write=$rand_write seconds=$(( $(date +%s) - start )) engine=$engine direct=$direct"
 """
 BENCH_FEATURES = ("cpu", "memory", "seq_read", "seq_write", "rand_read", "rand_write")  # as bridge/strategies/tarema.py
 
@@ -553,7 +554,7 @@ def node_bench():
             fields = dict(item.split("=", 1) for item in line.split()[1:])
             try:
                 measures[node] = {f: float(fields[f]) for f in BENCH_FEATURES} | {
-                    "engine": fields["engine"], "direct": fields["direct"] == "1"}
+                    "seconds": int(fields["seconds"]), "engine": fields["engine"], "direct": fields["direct"] == "1"}
             except (KeyError, ValueError):
                 raise RuntimeError(f"bench: nothing measured on {node}: {' | '.join(read)[:1200]!r}") from None
             print(f"bench {node}: {measures[node]}", file=sys.stderr)
@@ -657,11 +658,13 @@ def run(name, run_id, namespace, owner, out_root):
         raise RuntimeError("KEXP_PRIOR=llm: KEXP_SHEETS must give a data sheet for every node of the run")
     # Tarema groups the run's nodes from their measures (kexp.py bench), read once per campaign.
     bench = None
-    if strategy == "tarema":
+    if strategy in ("tarema", "tarema-wait"):
         known_bench = json.loads(Path(os.environ["KEXP_BENCH"]).read_text()) if os.environ.get("KEXP_BENCH") else {}
         if not all(node in known_bench for node in nodes):
             raise RuntimeError("tarema: KEXP_BENCH must give the measures of every node of the run (kexp.py bench)")
-        bench = {node: known_bench[node] for node in nodes}
+        # New: not a node of the campaign's training (KEXP_KNOWN_NODES), so measured as it joins.
+        known = set(os.environ.get("KEXP_KNOWN_NODES", "").split())
+        bench = {node: known_bench[node] | {"new": bool(known) and node not in known} for node in nodes}
     images = running_images()  # before any output: a run without clear provenance is not started
     check_no_other_run()
     check_idle(nodes)
