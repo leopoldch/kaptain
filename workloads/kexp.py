@@ -494,7 +494,14 @@ BENCH_IMAGE = "alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776
 # One line: cpu events/s, memory MiB/s, sequential KiB/s, random IOPS.
 BENCH_SCRIPT = r"""
 set -e
-apk add --no-cache -q sysbench fio jq >/dev/null
+# An index that did not download leaves the tools without their libraries: tried again, then
+# from a second mirror.
+for base in https://dl-cdn.alpinelinux.org/alpine https://dl-cdn.alpinelinux.org/alpine https://dl-cdn.alpinelinux.org/alpine https://mirrors.edge.kernel.org/alpine; do
+  printf '%s/v3.21/main\n%s/v3.21/community\n' "$base" "$base" > /etc/apk/repositories
+  apk add --no-cache -q sysbench fio jq >/dev/null 2>/tmp/apk.log && break
+  sleep 10
+done
+command -v sysbench >/dev/null && command -v fio >/dev/null && command -v jq >/dev/null || { echo "apk failed:"; cat /tmp/apk.log; exit 1; }
 cpu=$(sysbench cpu --cpu-max-prime=20000 --threads=1 --time=10 run | awk '/events per second/ {print $4}')
 memory=$(sysbench memory --memory-block-size=1M --memory-total-size=100G --threads=1 --time=10 run | grep -o '[0-9.]* MiB/sec' | cut -d' ' -f1)
 engine=libaio
@@ -548,7 +555,7 @@ def node_bench():
                 measures[node] = {f: float(fields[f]) for f in BENCH_FEATURES} | {
                     "engine": fields["engine"], "direct": fields["direct"] == "1"}
             except (KeyError, ValueError):
-                raise RuntimeError(f"bench: nothing measured on {node}: {' | '.join(read)[-300:]!r}") from None
+                raise RuntimeError(f"bench: nothing measured on {node}: {' | '.join(read)[:1200]!r}") from None
             print(f"bench {node}: {measures[node]}", file=sys.stderr)
         return measures
     finally:
