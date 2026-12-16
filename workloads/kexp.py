@@ -487,6 +487,74 @@ def node_sheets():
         delete_own_namespace(owner)
 
 
+BENCH_IMAGE = "alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"  # 3.21, every architecture
+# Tarema's micro-benchmarks (Bader et al. 2021): sysbench CPU (primes, one thread, 10 s) and
+# memory (1 MiB blocks, one thread), then fio sequential and random write and read, direct I/O,
+# on the node's own disk (an emptyDir). A 256 MiB file, not their 4 GB: the Pi and the Jetson.
+# One line: cpu events/s, memory MiB/s, sequential KiB/s, random IOPS.
+BENCH_SCRIPT = r"""
+set -e
+apk add --no-cache -q sysbench fio jq >/dev/null
+cpu=$(sysbench cpu --cpu-max-prime=20000 --threads=1 --time=10 run | awk '/events per second/ {print $4}')
+memory=$(sysbench memory --memory-block-size=1M --memory-total-size=100G --threads=1 --time=10 run | grep -o '[0-9.]* MiB/sec' | cut -d' ' -f1)
+engine=libaio
+fio --enghelp=libaio >/dev/null 2>&1 || engine=psync
+direct=1
+fio --name=probe --directory=/bench --size=4M --rw=write --direct=1 --ioengine=$engine >/dev/null 2>&1 || direct=0
+rm -f /bench/probe*
+f() { fio --name=t --directory=/bench --filename=bench --size=256M --runtime=15 --direct=$direct --ioengine=$engine --iodepth=64 --output-format=json "$@"; }
+seq_write=$(f --rw=write --bs=1M --end_fsync=1 | jq '.jobs[0].write.bw')
+seq_read=$(f --rw=read --bs=1M | jq '.jobs[0].read.bw')
+rand_read=$(f --rw=randread --bs=4k | jq '.jobs[0].read.iops')
+rand_write=$(f --rw=randwrite --bs=4k --end_fsync=1 | jq '.jobs[0].write.iops')
+echo "bench cpu=$cpu memory=$memory seq_read=$seq_read seq_write=$seq_write rand_read=$rand_read rand_write=$rand_write engine=$engine direct=$direct"
+"""
+BENCH_FEATURES = ("cpu", "memory", "seq_read", "seq_write", "rand_read", "rand_write")  # as bridge/strategies/tarema.py
+
+
+def node_bench():
+    """Each experiment node measured as Tarema measures it (BENCH_SCRIPT), one node at a time,
+    the cluster idle: the VMs share a host and its disk. A node whose pod did not finish in
+    6 min, or gave no number, raises."""
+    workers = worker_nodes()
+    check_no_other_run()
+    check_idle(workers)
+    owner, namespace = uuid.uuid4().hex, f"kexp-bench-{int(time.time())}"
+    template = read_manifest("noop")
+    measures = {}
+    try:
+        create_namespace(namespace, owner)
+        kubectl("-n", namespace, "delete", "networkpolicy", "deny-all")  # apk downloads the tools
+        for i, node in enumerate(sorted(workers)):
+            pod = copy.deepcopy(template)
+            pod["metadata"] = {"name": f"bench-{i}", "namespace": namespace, "annotations": {"kaptain.io/node": node}}
+            pod["spec"]["schedulerName"] = DEFAULT_SCHEDULER
+            pod["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
+            pod["spec"]["activeDeadlineSeconds"] = 360
+            pod["spec"]["securityContext"] = {"seccompProfile": {"type": "RuntimeDefault"}}  # root: apk installs the tools
+            pod["spec"]["volumes"] = [{"name": "bench", "emptyDir": {}}]
+            container = pod["spec"]["containers"][0]
+            container.update(image=BENCH_IMAGE, command=["sh", "-c", BENCH_SCRIPT],
+                             resources={"requests": {"cpu": "1", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
+                             securityContext={"allowPrivilegeEscalation": False},
+                             volumeMounts=[{"name": "bench", "mountPath": "/bench"}])
+            kubectl("create", "-f", "-", stdin=json.dumps(pod))
+            if not wait(namespace, i + 1, time.monotonic() + 380):
+                raise RuntimeError(f"bench: the pod on {node} did not finish in 6 min")
+            read = kubectl("-n", namespace, "logs", pod["metadata"]["name"]).strip().splitlines()
+            line = next((l for l in read if l.startswith("bench ")), "")
+            fields = dict(item.split("=", 1) for item in line.split()[1:])
+            try:
+                measures[node] = {f: float(fields[f]) for f in BENCH_FEATURES} | {
+                    "engine": fields["engine"], "direct": fields["direct"] == "1"}
+            except (KeyError, ValueError):
+                raise RuntimeError(f"bench: nothing measured on {node}: {' | '.join(read)[-300:]!r}") from None
+            print(f"bench {node}: {measures[node]}", file=sys.stderr)
+        return measures
+    finally:
+        delete_own_namespace(owner)
+
+
 def check_no_other_run():
     """Another run's namespace, or a killed run's: deleting either is for `kexp.py cleanup`, not for a run."""
     namespaces = kubectl("get", "namespaces", "-l", EXPERIMENT_LABEL, "-o", "name").split()
@@ -507,14 +575,15 @@ def check_idle(workers):
         raise RuntimeError(f"cluster not idle, stop these first: {' '.join(busy)}")
 
 
-def settle(phase, prior="", sheets=None):
+def settle(phase, prior="", sheets=None, bench=None):
     """Has the decider's policy finish learning from the run that ended and get ready for the
     next one (bridge/strategies/kaptain.py): between runs, off the decision path. prior: what the
     next run gives the task and node pairs never run (KEXP_PRIOR), on the nodes of sheets, each
     with its data sheet (node_sheets). Raises when it did not: a
     failed update, a prior the policy cannot take or the LLM did not give, or no answer."""
     path = f"/api/v1/namespaces/kube-system/services/kaptain-decider:8888/proxy/settle?phase={phase}&prior={prior}"
-    return json.loads(kubectl("create", "--raw", path, "-f", "-", stdin=json.dumps({"sheets": sheets or {}}), timeout_s=600))
+    body = {"sheets": sheets or {}} | ({"bench": bench} if bench else {})  # bench: tarema's node measures
+    return json.loads(kubectl("create", "--raw", path, "-f", "-", stdin=json.dumps(body), timeout_s=600))
 
 
 def check_learned(phase, before, after):
@@ -579,6 +648,13 @@ def run(name, run_id, namespace, owner, out_root):
     sheets = {node: known_sheets.get(node, "") for node in nodes}
     if prior == "llm" and not all(sheets.values()):
         raise RuntimeError("KEXP_PRIOR=llm: KEXP_SHEETS must give a data sheet for every node of the run")
+    # Tarema groups the run's nodes from their measures (kexp.py bench), read once per campaign.
+    bench = None
+    if strategy == "tarema":
+        known_bench = json.loads(Path(os.environ["KEXP_BENCH"]).read_text()) if os.environ.get("KEXP_BENCH") else {}
+        if not all(node in known_bench for node in nodes):
+            raise RuntimeError("tarema: KEXP_BENCH must give the measures of every node of the run (kexp.py bench)")
+        bench = {node: known_bench[node] for node in nodes}
     images = running_images()  # before any output: a run without clear provenance is not started
     check_no_other_run()
     check_idle(nodes)
@@ -616,7 +692,7 @@ def run(name, run_id, namespace, owner, out_root):
     created = False
     try:
         if plugin:  # raises before any pod: the run does not start
-            meta["settled"] = settle(meta["phase"], prior or "", sheets)
+            meta["settled"] = settle(meta["phase"], prior or "", sheets, bench)
         create_namespace(namespace, owner)
         created = True
         complete = run_pods(out, namespace, pods, nodes, experiment["timeout_s"])
@@ -933,7 +1009,7 @@ def run_and_report(name, out_root):
 
 def main():
     parser = argparse.ArgumentParser(prog="kexp")
-    parser.add_argument("command", choices=["list", "manifests", "run", "cleanup", "sheets"])
+    parser.add_argument("command", choices=["list", "manifests", "run", "cleanup", "sheets", "bench"])
     parser.add_argument("experiment", nargs="?")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
@@ -946,6 +1022,8 @@ def main():
         return delete_stale_namespaces()
     if args.command == "sheets":
         return print(json.dumps(node_sheets(), indent=2))
+    if args.command == "bench":
+        return print(json.dumps(node_bench(), indent=2))
     if not run_and_report(args.experiment, args.out):
         sys.exit(1)
 

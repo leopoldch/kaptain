@@ -46,7 +46,9 @@ def settle(phase: str = "", prior: str = "", details: dict = Depends(details)):
     # A failure answers 500: kexp then does not start the next run.
     started = time.perf_counter()
     try:
-        result = strategy.settle(phase, prior, details.get("sheets"))
+        # The node measures, only for tarema (kexp.py bench): another policy refuses them.
+        bench = {"bench": details["bench"]} if details.get("bench") else {}
+        result = strategy.settle(phase, prior, details.get("sheets"), **bench)
     except Exception:
         log.exception(json.dumps({"event": "settle", "strategy": strategy.name, "phase": phase, "prior": prior, "status": "error",
                                   "duration_ms": round((time.perf_counter() - started) * 1000, 3)}))

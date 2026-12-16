@@ -25,7 +25,7 @@ on:
         default: even-5s even-10s
         type: string
       strategies:
-        description: Policies, separated by spaces; kaptain-b<beta>-l<lambda>[-llm|-placebo][-ef] sets its weights, Phi and earliest-finish prior, kaptain[-b<beta>]-pod[-alone][-ef] rewards each decision for its own pod, -alone without the pods it slows, -hide with one node hidden at each training run and given a noisy prior; default-scheduler; pin-<node>
+        description: Policies, separated by spaces; kaptain-b<beta>-l<lambda>[-llm|-placebo][-ef] sets its weights, Phi and earliest-finish prior, kaptain[-b<beta>]-pod[-alone][-ef] rewards each decision for its own pod, -alone without the pods it slows, -hide with one node hidden at each training run and given a noisy prior; tarema (Bader et al. 2021, the nodes measured first); default-scheduler; pin-<node>
         required: true
         default: kaptain-pod-alone earliest-finish shortest-estimate least-allocated default-scheduler
         type: string
@@ -86,7 +86,8 @@ jobs:
   run:
     if: >-
       github.repository == 'leopoldch/kaptain' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref == 'refs/heads/exp/tarema')
     runs-on: [self-hosted, linux, x64, kaptain-cluster]
     timeout-minutes: 4320
     steps:

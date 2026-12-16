@@ -85,6 +85,17 @@ if [[ -n ${read_sheets:-} ]]; then
   cat "$OUT/node-sheets.json"
 fi
 
+# Tarema groups the nodes from micro-benchmarks: every node of the campaign measured once, the
+# cluster idle, and kept with the results (kexp.py bench).
+if [[ " ${strategies[*]} " == *" tarema "* ]]; then
+  mkdir -p "$OUT"
+  python3 workloads/kexp.py cleanup
+  KEXP_NODES="${KEXP_NODES:-} ${eval_sets[*]}" python3 workloads/kexp.py bench > "$OUT/node-bench.json" ||
+    { echo 'tarema: the nodes could not be measured'; exit 1; }
+  export KEXP_BENCH=$OUT/node-bench.json
+  cat "$OUT/node-bench.json"
+fi
+
 failed=0
 runs=()
 for group in "${groups[@]}"; do

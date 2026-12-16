@@ -4,7 +4,7 @@ set -euo pipefail
 
 strategy=${1:-}
 case "$strategy" in
-  dummy-random|earliest-finish|largest-cpu-capacity|least-allocated|least-used|shortest-estimate|slowed-estimate-fixed|slowed-estimate-learned) ;;
+  dummy-random|earliest-finish|largest-cpu-capacity|least-allocated|least-used|shortest-estimate|slowed-estimate-fixed|slowed-estimate-learned|tarema) ;;
   *) [[ $strategy =~ ^kaptain(-b[0-9]+(\.[0-9]+)?)?(-pod(-alone)?|(-l[0-9]+(\.[0-9]+)?(-llm|-placebo)?)?)(-ef)?(-hide)?$ ]] ||
        { echo 'Usage: bash deploy-policy.sh POLICY' >&2; exit 2; } ;;
 esac
