@@ -4,7 +4,7 @@ nodes:
   - { name: worker-fast,   cpus: 4, memory: 3072, cpu_cap: 100, experiment: true }
   # The Raspberry Pi 5: on the real cluster, 7 to 9 times slower than the VMs on the CPU task, with
   # as much memory as the largest VM, so least-allocated sees it as just as big.
-  # Set cpu_cap from the calibration (README). A CPU cap does not make it slow on disk, as the
+  # Set cpu_cap from the calibration (vagrant/README.md). A CPU cap does not make it slow on disk, as the
   # real one is.
   - { name: worker-pi,     cpus: 4, memory: 3072, cpu_cap: 15,  experiment: true }
   # The real 1-vCPU VMs are not capped: alone, they are only 8 to 30% slower than a big VM.
